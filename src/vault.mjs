@@ -61,6 +61,7 @@ export function loadState(dir) {
   if (!Array.isArray(state.accounts)) state.accounts = [];
   if (!Array.isArray(state.records)) state.records = [];
   if (state.browserCheckinEnabled === undefined) state.browserCheckinEnabled = true;
+  for (const a of state.accounts) if (!a.platform) a.platform = 'doubao';
   return state;
 }
 

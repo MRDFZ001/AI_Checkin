@@ -3,6 +3,7 @@
 // 配置全部走环境变量；未配置 SMTP_HOST 时静默跳过，邮件失败绝不影响签到本身。
 import net from 'node:net';
 import tls from 'node:tls';
+import { platformName } from './platforms/index.mjs';
 
 export const STATUS_TEXT = {
   claimed: '签到成功（额度已领取）',
@@ -170,7 +171,7 @@ export async function notifyCheckin(results, { day, timeSec } = {}) {
   const lines = [
     `签到时间：${day} ${timeSec || ''}（北京时间）`,
     '',
-    ...results.map((r) => `- ${r.alias}：${STATUS_TEXT[r.status] || r.status}${r.bizMessage ? `（${r.bizMessage}）` : ''}`),
+    ...results.map((r) => `- [${platformName(r.platform)}] ${r.alias}：${STATUS_TEXT[r.status] || r.status}${r.credit ? ` +${r.credit}` : ''}${r.bizMessage ? `（${r.bizMessage}）` : ''}`),
   ];
   if (results.some((r) => r.status === 'needs_login')) {
     lines.push('', '登录失效的账号请重新扫码：docker compose exec ai-checkin node src/run.mjs login <别名>');

@@ -18,6 +18,18 @@ import {
 import { browserLogin } from './browser-login.mjs';
 import { browserCheckin } from './browser-checkin.mjs';
 import { notifyCheckin, sendTestMail, mailConfig } from './mail.mjs';
+import { PLATFORMS, platformName, isPlatformId } from './platforms/index.mjs';
+import { parseWorkbuddyCredential, workbuddyCheckin } from './platforms/workbuddy.mjs';
+import { qoderCheckin } from './platforms/qoder.mjs';
+import { jimengCheckin, JIMENG_LOGIN_URL, newJimengWebId } from './platforms/jimeng.mjs';
+import {
+  createTraeIdentity, createPkce, buildTraeAuthUrl, parseTraeCallback,
+  exchangeTraeAuthCode, traeCheckin,
+} from './platforms/trae.mjs';
+import { BROWSER_PLATFORMS, browserPlatformCheckin, browserPlatformLogin } from './platforms/browser-platforms.mjs';
+import { browserWaitLogin, cookieValue as browserCookieValue } from './platforms/browser.mjs';
+import { randomBytes } from 'node:crypto';
+import { createInterface } from 'node:readline';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -83,46 +95,19 @@ export function pruneLogs(dir, keepDays = 30) {
   }
 }
 
-// 跑一个账号一次签到（含 reserve 防重、状态更新、日志、records）
-// pending 后 30 分钟限次重试 claim（opts.force 手动跑立即重试）；
-// 未到重试时间只回查，绝不每分钟刷接口。
-export async function runOneAccount(state, account, dir, opts = {}) {
-  const { day, timeSec } = beijingNow();
-  const now = opts.now || Date.now();
-  const sameDay = account.lastCheckin?.day === day;
-  const alreadyReserved = sameDay && account.lastCheckin?.reserved === true;
-  let attempts = sameDay ? (account.lastCheckin.attempts || (alreadyReserved ? 1 : 0)) : 0;
-  const queryOnly = alreadyReserved && !opts.force && !pendingRetryDue(account.lastCheckin, now);
-  let result;
-  try {
-    const reserve = () => {
-      attempts += 1;
-      account.lastCheckin = { day, status: 'submitting', reserved: true, attempts, at: now };
-      saveState(state, dir);
-    };
-    if (opts.fetchImpl || opts.httpOnly) {
-      // 测试 / 只查状态：旧 HTTP 链路（reward/claim 直调已证死，只在 mock 里用）
-      result = await checkin(account.session, { fetchImpl: opts.fetchImpl, queryOnly, reserve });
-    } else if (!state.browserCheckinEnabled && !opts.allowBrowserClick) {
-      // 浏览器点击签到被关闭（set-browser-checkin false）：只查状态，绝不提交。
-      result = await checkin(account.session, { queryOnly: true });
-      if (result.status === 'pending') {
-        result = { ...result, bizMessage: '浏览器活动页签到待启用确认，未提交领取' };
-      }
-    } else if (queryOnly) {
-      result = await checkin(account.session, { queryOnly: true });
-    } else {
-      // 主路：官方活动页浏览器点击（页面 SDK 现场签名），一号一个持久 profile。
-      result = await browserCheckin(account.session, {
-        profileDir: join(dir, `checkin-profile-${account.id}`),
-        probeOnly: Boolean(opts.probeOnly),
-        reserve,
-      });
-      if (result.probe) attempts = sameDay ? (account.lastCheckin?.attempts || 0) : 0;
-    }
-  } catch (e) {
-    result = { status: 'unknown', upstreamCode: 0, ms: 0 };
+// 非豆包平台签到分发。返回 {status, credit?, bizMessage?, sessionPatch?}。
+async function platformCheckin(account, dir, opts = {}) {
+  switch (account.platform) {
+    case 'workbuddy': return workbuddyCheckin(account.session, opts);
+    case 'trae': return traeCheckin(account.session, opts);
+    case 'qoder': return qoderCheckin(account.session, opts);
+    case 'jimeng': return jimengCheckin(account.session, opts);
+    default: return browserPlatformCheckin(account.platform, account, dir);
   }
+}
+
+// 签到结果落账：状态机、records、日志（各平台共用）。
+function finishResult(state, account, dir, result, attempts, day, now, timeSec) {
   const status = result.status;
   account.lastCheckin = {
     day, status, reserved: status === 'pending', attempts, at: now,
@@ -154,15 +139,72 @@ export async function runOneAccount(state, account, dir, opts = {}) {
     account.retryAt = 0;
     account.reserved = false;
   }
-  appendRecord(state, { alias: account.alias, day, status, at: Date.now() });
+  appendRecord(state, { platform: account.platform || 'doubao', alias: account.alias, day, status, at: Date.now() });
   saveState(state, dir);
   logLine(dir, {
-    time: timeSec, alias: account.alias, status,
+    time: timeSec, platform: account.platform || 'doubao', alias: account.alias, status,
     upstream_code: result.upstreamCode || 0, ms: result.ms || 0,
+    ...(result.credit !== undefined ? { credit: result.credit } : {}),
     ...(result.bizMessage ? { biz_message: result.bizMessage } : {}),
     ...(status === 'pending' ? { attempts, next_retry_at: account.lastCheckin.nextRetryAt } : {}),
   });
   return result;
+}
+
+// 跑一个账号一次签到（含 reserve 防重、状态更新、日志、records）
+// pending 后限次重试（opts.force 手动跑立即重试）；
+// 未到重试时间只回查，绝不每分钟刷接口。
+export async function runOneAccount(state, account, dir, opts = {}) {
+  const { day, timeSec } = beijingNow();
+  const now = opts.now || Date.now();
+  const sameDay = account.lastCheckin?.day === day;
+  const alreadyReserved = sameDay && account.lastCheckin?.reserved === true;
+  let attempts = sameDay ? (account.lastCheckin.attempts || (alreadyReserved ? 1 : 0)) : 0;
+  if ((account.platform || 'doubao') !== 'doubao') {
+    attempts += 1;
+    account.lastCheckin = { day, status: 'submitting', reserved: true, attempts, at: now };
+    saveState(state, dir);
+    let result;
+    try {
+      result = await platformCheckin(account, dir, opts);
+    } catch (e) {
+      result = { status: 'unknown', upstreamCode: 0, ms: 0, bizMessage: e.message };
+    }
+    if (result.sessionPatch) Object.assign(account.session, result.sessionPatch);
+    return finishResult(state, account, dir, result, attempts, day, now, timeSec);
+  }
+  const queryOnly = alreadyReserved && !opts.force && !pendingRetryDue(account.lastCheckin, now);
+  let result;
+  try {
+    const reserve = () => {
+      attempts += 1;
+      account.lastCheckin = { day, status: 'submitting', reserved: true, attempts, at: now };
+      saveState(state, dir);
+    };
+    if (opts.fetchImpl || opts.httpOnly) {
+      // 测试 / 只查状态：旧 HTTP 链路（reward/claim 直调已证死，只在 mock 里用）
+      result = await checkin(account.session, { fetchImpl: opts.fetchImpl, queryOnly, reserve });
+    } else if (!state.browserCheckinEnabled && !opts.allowBrowserClick) {
+      // 浏览器点击签到被关闭（set-browser-checkin false）：只查状态，绝不提交。
+      result = await checkin(account.session, { queryOnly: true });
+      if (result.status === 'pending') {
+        result = { ...result, bizMessage: '浏览器活动页签到待启用确认，未提交领取' };
+      }
+    } else if (queryOnly) {
+      result = await checkin(account.session, { queryOnly: true });
+    } else {
+      // 主路：官方活动页浏览器点击（页面 SDK 现场签名），一号一个持久 profile。
+      result = await browserCheckin(account.session, {
+        profileDir: join(dir, `checkin-profile-${account.id}`),
+        probeOnly: Boolean(opts.probeOnly),
+        reserve,
+      });
+      if (result.probe) attempts = sameDay ? (account.lastCheckin?.attempts || 0) : 0;
+    }
+  } catch (e) {
+    result = { status: 'unknown', upstreamCode: 0, ms: 0 };
+  }
+  return finishResult(state, account, dir, result, attempts, day, now, timeSec);
 }
 
 function accountDue(account, state, now = Date.now()) {
@@ -182,7 +224,7 @@ export async function runDue(state, dir, opts = {}) {
   for (let i = 0; i < due.length; i++) {
     if (i > 0) await sleep(5000 + randomInt(0, 5000));
     const r = await runOneAccount(state, due[i], dir, opts);
-    results.push({ alias: due[i].alias, ...r });
+    results.push({ alias: due[i].alias, platform: due[i].platform || 'doubao', ...r });
   }
   return results;
 }
@@ -233,6 +275,7 @@ async function finalizeLogin(alias, dir, cookiesInput, opts = {}) {
   const existing = alias ? findAccount(state, alias) : null;
   const account = {
     id: existing ? existing.id : newAccountId(),
+    platform: 'doubao',
     alias: alias || idCheck.name || `豆包账号-${state.accounts.length + 1}`,
     identity: idCheck.identity || '',
     enabled: true, auto: true, state: 'ready',
@@ -380,6 +423,7 @@ export async function importCommand(file, dir, opts = {}) {
       if (existing) { console.log(`跳过 ${row.alias || row.id}：id 已存在。`); continue; }
       addAccount(state, {
         id: row.id || newAccountId(),
+        platform: 'doubao',
         alias: row.alias || idCheck.name || '豆包账号',
         identity: idCheck.identity || '',
         enabled: row.enabled !== false, auto: row.auto !== false, state: 'ready',
@@ -397,17 +441,188 @@ export async function importCommand(file, dir, opts = {}) {
   return 0;
 }
 
+// ---------- 多平台登录 ----------
+
+function getOrCreatePlatformAccount(state, platformId, alias) {
+  const existing = alias
+    ? state.accounts.find((a) => a.platform === platformId && a.alias === alias)
+    : null;
+  if (existing) return existing;
+  const count = state.accounts.filter((a) => a.platform === platformId).length;
+  const account = {
+    id: newAccountId(),
+    platform: platformId,
+    alias: alias || `${platformName(platformId)}账号-${count + 1}`,
+    identity: '',
+    enabled: true, auto: true, state: 'ready',
+    session: {},
+    lastCheckin: null, reserved: false, failureAt: 0, upstreamCode: 0, retryAt: 0,
+  };
+  addAccount(state, account);
+  return account;
+}
+
+// 平台账号入库收尾：保存会话 → 立即跑一次签到验证。
+async function finalizePlatformAccount(platformId, alias, dir, session, opts = {}) {
+  const state = loadState(dir);
+  const account = getOrCreatePlatformAccount(state, platformId, alias);
+  if (session) account.session = session;
+  account.state = 'ready';
+  account.enabled = true;
+  account.auto = true;
+  saveState(state, dir);
+  console.log(`正在用 ${platformName(platformId)} 账号「${account.alias}」跑一次签到验证……`);
+  const r = await runOneAccount(state, account, dir, { force: true, ...opts });
+  if (r.status === 'claimed' || r.status === 'done') {
+    console.log(`接入完成：[${platformName(platformId)}] ${account.alias} 签到验证通过（${r.status}${r.credit ? `，+${r.credit}` : ''}）。`);
+    return 0;
+  }
+  console.log(`签到验证结果：${r.status}${r.bizMessage ? `（${r.bizMessage}）` : ''}。账号已入库，定时签到会继续跑。`);
+  return r.status === 'inactive' || r.status === 'ineligible' ? 0 : 1;
+}
+
+function readStdinLine(prompt) {
+  return new Promise((resolve) => {
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    rl.question(prompt, (answer) => { rl.close(); resolve(answer.trim()); });
+  });
+}
+
+// Trae CN 登录：打印授权链接，用户浏览器登录后粘贴回调 URL。
+async function traeLoginCommand(alias, dir, callbackArg) {
+  const identity = createTraeIdentity();
+  const pkce = createPkce();
+  const loginTraceId = randomBytes(16).toString('hex');
+  const url = buildTraeAuthUrl(identity, { loginTraceId, codeChallenge: pkce.challenge });
+  console.log('请在自己浏览器打开下面的链接并登录 Trae CN：');
+  console.log(url);
+  console.log('登录完成后浏览器会跳转到一个打不开的 127.0.0.1 地址（正常现象），把地址栏完整 URL 复制粘贴到这里回车：');
+  const callbackUrl = callbackArg || await readStdinLine('回调 URL：');
+  const parsed = parseTraeCallback(callbackUrl);
+  if (parsed.loginTraceId && parsed.loginTraceId !== loginTraceId) {
+    console.log('回调与本次登录会话不匹配（loginTraceID 不一致），请重新运行 login trae。');
+    return 1;
+  }
+  let tokens;
+  if (parsed.authCode) {
+    tokens = await exchangeTraeAuthCode(identity, {
+      authCode: parsed.authCode, codeVerifier: pkce.verifier, host: parsed.host,
+    });
+  } else {
+    tokens = { accessToken: parsed.accessToken || '', refreshToken: parsed.refreshToken };
+  }
+  const session = {
+    ...identity,
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
+    userId: parsed.userId || '',
+    name: parsed.name || '',
+    host: parsed.host,
+  };
+  return finalizePlatformAccount('trae', alias || parsed.name || undefined, dir, session);
+}
+
+// Qoder CN 登录：粘贴桌面端 access token（可选第二行 machine-id）。
+async function qoderLoginCommand(alias, dir) {
+  console.log('请粘贴 Qoder 桌面端的 access token 后回车（token 会过期，失效后重新粘贴）：');
+  const token = await readStdinLine('token：');
+  if (!token) { console.log('token 为空，已取消。'); return 1; }
+  const machineId = await readStdinLine('machine-id（可选，没有直接回车）：');
+  return finalizePlatformAccount('qoder', alias, dir, { token, machineId: machineId || '' });
+}
+
+// WorkBuddy 导入：凭据 JSON 文件（导入后删除文件，避免明文 token 留盘）。
+async function workbuddyImportCommand(file, alias, dir) {
+  if (!file || !existsSync(file)) { console.log(`找不到凭据文件：${file || ''}`); return 1; }
+  let session;
+  try {
+    session = parseWorkbuddyCredential(readFileSync(file, 'utf8'));
+  } catch (e) {
+    console.log(`凭据解析失败：${e.message}`);
+    return 1;
+  }
+  const code = await finalizePlatformAccount('workbuddy', alias, dir, session);
+  try { unlinkSync(file); console.log('导入文件已删除（凭据已加密入库）。'); } catch { /* ignore */ }
+  return code;
+}
+
+// Qoder 导入：文件第一行 token，第二行可选 machine-id。
+async function qoderImportCommand(file, alias, dir) {
+  if (!file || !existsSync(file)) { console.log(`找不到 token 文件：${file || ''}`); return 1; }
+  const lines = readFileSync(file, 'utf8').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  if (!lines.length) { console.log('token 文件为空。'); return 1; }
+  const code = await finalizePlatformAccount('qoder', alias, dir, {
+    token: lines[0], machineId: lines[1] || '',
+  });
+  try { unlinkSync(file); console.log('导入文件已删除（token 已加密入库）。'); } catch { /* ignore */ }
+  return code;
+}
+
+// 浏览器扫码平台登录（智谱 / MiniMax / 扣子 / 扣子编程 / 即梦）。
+async function browserLoginPlatformCommand(platformId, alias, dir) {
+  const state = loadState(dir);
+  const account = getOrCreatePlatformAccount(state, platformId, alias);
+  saveState(state, dir);
+  const uuid = randomUUID();
+  const d = qrDir(dir);
+  mkdirSync(d, { recursive: true });
+  const onQr = async (pngBytes) => {
+    writeFileSync(join(d, `login-${uuid}.png`), pngBytes);
+    writeFileSync(join(d, 'login.png'), pngBytes);
+    writeQrStatus(dir, uuid, 'waiting_scan', { createdAt: Date.now(), platform: platformId });
+    console.log(`登录页截图已生成：${join(d, 'login.png')}，请打开图片扫码/完成登录（5 分钟内有效，截图每 20 秒刷新）。`);
+  };
+  try {
+    if (platformId === 'jimeng') {
+      const { status, page } = await browserWaitLogin({
+        profileDir: join(dir, 'profiles', `jimeng-${account.id}`),
+        url: JIMENG_LOGIN_URL,
+        onQr,
+        isLoggedIn: async (p) => {
+          const cookies = await p.getCookies().catch(() => []);
+          return browserCookieValue(cookies, 'sessionid', 'jianying.com').length > 20;
+        },
+      });
+      if (status !== 'confirmed' || !page) {
+        console.log('登录未完成（超时），请重新运行 login jimeng。');
+        cleanupQr(dir, uuid);
+        return 1;
+      }
+      const cookies = await page.getCookies().catch(() => []);
+      const session = {
+        sessionid: browserCookieValue(cookies, 'sessionid', 'jianying.com'),
+        uidTt: browserCookieValue(cookies, 'uid_tt', 'jianying.com'),
+        webId: newJimengWebId(),
+      };
+      await page.close().catch(() => {});
+      cleanupQr(dir, uuid);
+      return finalizePlatformAccount('jimeng', account.alias, dir, session);
+    }
+    const status = await browserPlatformLogin(platformId, account, dir, onQr);
+    cleanupQr(dir, uuid);
+    if (status !== 'confirmed') {
+      console.log(`登录未完成（超时），请重新运行 login ${platformId}。`);
+      return 1;
+    }
+    return finalizePlatformAccount(platformId, account.alias, dir, null);
+  } catch (e) {
+    cleanupQr(dir, uuid);
+    console.log(`登录失败：${e.message}`);
+    return 1;
+  }
+}
+
 export function statusCommand(dir) {
   const state = loadState(dir);
   const mail = mailConfig();
   console.log(`签到时间：${effectiveTime(state)}（北京时间）  开关：${state.enabled ? '开' : '关'}  浏览器签到：${state.browserCheckinEnabled ? '已启用' : '已关闭'}  邮件提醒：${mail ? mail.notify : '未配置'}  账号：${state.accounts.length} 个`);
-  if (!state.accounts.length) { console.log('暂无账号。跑 node src/run.mjs login <别名> 浏览器扫码加账号。'); return 0; }
+  if (!state.accounts.length) { console.log('暂无账号。跑 node src/run.mjs login <平台> <别名> 加账号，平台见 login --help 说明（默认豆包）。'); return 0; }
   for (const a of state.accounts) {
     const last = a.lastCheckin
       ? `${a.lastCheckin.day} ${a.lastCheckin.status}` : '未跑过';
     const extra = a.lastCheckin?.status === 'pending'
       ? `  attempts=${a.lastCheckin.attempts || 0} next_retry=${a.lastCheckin.nextRetryAt ? new Date(a.lastCheckin.nextRetryAt).toISOString() : '-'}` : '';
-    console.log(`- ${a.alias}  state=${a.state}  last=${last}${extra}`);
+    console.log(`- [${platformName(a.platform)}] ${a.alias}  state=${a.state}  last=${last}${extra}`);
   }
   return 0;
 }
@@ -441,6 +656,8 @@ export async function serve(dir, opts = {}) {
     const results = [];
     for (const account of state.accounts) {
       if (busy.has(account.id)) continue;
+      const minTime = PLATFORMS[account.platform]?.minTime;
+      if (minTime && time < minTime) continue;
       if (!accountDue(account, state)) continue;
       if (account.lastCheckin?.day === day && account.lastCheckin.status === 'pending') {
         // pending：未到重试时间直接跳过，不每分钟回查刷接口；
@@ -449,7 +666,7 @@ export async function serve(dir, opts = {}) {
         busy.add(account.id);
         try {
           const r = await runOneAccount(state, account, dir, opts);
-          results.push({ alias: account.alias, ...r });
+          results.push({ alias: account.alias, platform: account.platform || 'doubao', ...r });
         } finally { busy.delete(account.id); }
         continue;
       }
@@ -457,7 +674,7 @@ export async function serve(dir, opts = {}) {
       busy.add(account.id);
       try {
         const r = await runOneAccount(state, account, dir, opts);
-        results.push({ alias: account.alias, ...r });
+        results.push({ alias: account.alias, platform: account.platform || 'doubao', ...r });
       } finally { busy.delete(account.id); }
       await sleep(5000 + randomInt(0, 5000));
     }
@@ -483,7 +700,7 @@ async function main() {
         const account = findAccount(state, arg);
         if (!account) { console.log(`找不到账号 ${arg}`); process.exit(1); }
         const r = await runOneAccount(state, account, dir, { force: true });
-        await notifyCheckin([{ alias: account.alias, ...r }], beijingNow());
+        await notifyCheckin([{ alias: account.alias, platform: account.platform || 'doubao', ...r }], beijingNow());
       } else {
         const results = await runDue(state, dir, { force: true });
         if (!results.length) console.log('今天没有需要签到的账号。');
@@ -496,12 +713,34 @@ async function main() {
     case 'login-browser':
     case 'login-http': {
       const rest = process.argv.slice(3);
-      const alias = rest.find((a) => !a.startsWith('--'));
+      const positional = rest.filter((a) => !a.startsWith('--'));
+      const first = positional[0];
+      if (isPlatformId(first) && first !== 'doubao') {
+        const alias = positional[1];
+        if (first === 'trae') {
+          const cbIdx = rest.indexOf('--callback');
+          process.exit(await traeLoginCommand(alias, dir, cbIdx >= 0 ? rest[cbIdx + 1] : undefined));
+        } else if (first === 'qoder') {
+          process.exit(await qoderLoginCommand(alias, dir));
+        } else if (first === 'workbuddy') {
+          console.log('WorkBuddy 用导入凭据文件接入：node src/run.mjs import workbuddy <凭据文件> [别名]');
+          process.exit(1);
+        } else {
+          process.exit(await browserLoginPlatformCommand(first, alias, dir));
+        }
+        break;
+      }
+      const alias = first === 'doubao' ? positional[1] : first;
       const mode = cmd === 'login-http' || rest.includes('--http') ? 'http' : 'browser';
       process.exit(await loginCommand(alias, dir, { mode, probe: rest.includes('--probe') }));
       break;
     }
-    case 'import': process.exit(await importCommand(arg, dir)); break;
+    case 'import': {
+      if (arg === 'workbuddy') process.exit(await workbuddyImportCommand(arg2, process.argv[5], dir));
+      else if (arg === 'qoder') process.exit(await qoderImportCommand(arg2, process.argv[5], dir));
+      else process.exit(await importCommand(arg, dir));
+      break;
+    }
     case 'remove': {
       const state = loadState(dir);
       if (!findAccount(state, arg)) { console.log(`找不到账号 ${arg}`); process.exit(1); }
@@ -550,7 +789,10 @@ async function main() {
         '用法：node src/run.mjs <命令>',
         '  serve              常驻，每天到点（默认 09:30 北京时间，CHECKIN_TIME 或 set-time 可改）自动签到',
         '  once [别名或id]    立即跑一次（全部或单个账号）',
-        '  login [别名]       浏览器扫码加账号（默认；容器内 Chromium 打开登录页截图二维码，豆包 App 扫码）',
+        '  login [别名]       豆包扫码加账号（容器内 Chromium 打开登录页截图二维码，豆包 App 扫码）',
+        '  login <平台> [别名]  其他平台加账号：zhipu/minimax/jimeng/coze/coze-code 扫码，trae 粘贴回调，qoder 粘贴 token',
+        '  import workbuddy <文件> [别名]  导入 WorkBuddy 明文凭据 JSON（导入后文件删除）',
+        '  import qoder <文件> [别名]  导入 Qoder token 文件（第一行 token，第二行可选 machine-id）',
         '  login --http [别名]  纯 HTTP 扫码旧路（三次失败 2156，仅备选）',
         '  login --probe      只生成二维码截图验证后停掉清理，不入库',
         '  import <文件>      备选：导入原项目格式的账号 JSON（导入后文件立即删除）',

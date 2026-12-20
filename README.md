@@ -4,14 +4,22 @@
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED.svg)](docker-compose.yml)
 [![Node](https://img.shields.io/badge/Node-%3E%3D22-339933.svg)](package.json)
 
-多平台 AI 每日自动签到服务：扫码登录、定时签到、邮件提醒。目前支持豆包，后续逐步接入其他 AI 平台。零 npm 依赖，零监听端口，适合部署在 NAS 或任意 Docker 主机上常驻运行。
+多平台 AI 每日自动签到服务：扫码登录、定时签到、邮件提醒。支持豆包、WorkBuddy、Trae CN、Qoder CN、智谱清言、MiniMax Code、即梦、扣子与扣子编程。零 npm 依赖，零监听端口，适合部署在 NAS 或任意 Docker 主机上常驻运行。
 
 ## 支持平台
 
-| 平台 | 状态 | 说明 |
-| --- | --- | --- |
-| 豆包 | 已支持 | 多账号扫码登录、每日自动签到 |
-| 其他 AI 平台 | 计划中 | 按平台逐个接入，接入方式与豆包一致：扫码登录、定时签到、邮件提醒 |
+| 平台 | 状态 | 每日奖励 | 登录方式 |
+| --- | --- | --- | --- |
+| 豆包 | 已支持（实测） | 工作额度 +200 | 豆包 App 扫码 |
+| WorkBuddy | 实验性 | 100 积分 | 导入桌面端/CLI 明文凭据文件 |
+| Trae CN | 实验性 | 约 100 积分 | 浏览器 OAuth 登录后粘贴回调 URL |
+| Qoder CN | 实验性 | 100 Credits（10:00 刷新） | 粘贴桌面端 access token |
+| 智谱清言 | 实验性 | 每日登录积分 | 浏览器扫码 |
+| MiniMax Code | 实验性 | 400 积分（第 4/7 天 1000） | 微信扫码 |
+| 即梦 | 实验性 | 每日免费积分 | 浏览器登录 |
+| 扣子 / 扣子编程 | 实验性 | 登录奖励 / 1500 活动积分 | 浏览器登录 |
+
+「实验性」表示已按公开实现完成接入并通过模拟测试，但尚未用真实账号全程实测；首次登录时程序会立即跑一次签到验证，结果以验证输出为准。Kimi、文心一言、DeepSeek、通义千问等平台没有每日签到机制，不在支持范围内。
 
 ## 功能特性
 
@@ -47,7 +55,31 @@ docker compose exec ai-checkin node src/run.mjs status
 docker compose logs -f
 ```
 
-此后容器常驻，每天到点自动签到，无需其他操作。
+此后容器常驻，每天到点自动签到，无需其他操作。Qoder CN 额度每天 10:00 刷新，该平台账号自动在 10:05 后执行，其余平台按配置的签到时间执行。
+
+### 其他平台登录
+
+```bash
+# 智谱清言 / MiniMax Code / 即梦 / 扣子 / 扣子编程：浏览器扫码（截图在 data/qr/login.png）
+docker compose exec ai-checkin node src/run.mjs login zhipu 账号别名
+docker compose exec ai-checkin node src/run.mjs login minimax 账号别名
+docker compose exec ai-checkin node src/run.mjs login jimeng 账号别名
+docker compose exec ai-checkin node src/run.mjs login coze 账号别名
+docker compose exec ai-checkin node src/run.mjs login coze-code 账号别名
+
+# Trae CN：按提示在浏览器打开授权链接登录，再把回调 URL 粘贴回来（需 -it）
+docker compose exec -it ai-checkin node src/run.mjs login trae 账号别名
+
+# Qoder CN：粘贴桌面端 access token
+docker compose exec -it ai-checkin node src/run.mjs login qoder 账号别名
+
+# WorkBuddy：把电脑上登录后的明文凭据文件放到 data/ 下再导入
+# 凭据位置：~/.workbuddy/auth/workbuddy-desktop.info（旧版明文）
+# 或 CodeBuddy CLI 的 Tencent-Cloud.coding-copilot.info
+docker compose exec ai-checkin node src/run.mjs import workbuddy /data/workbuddy-desktop.info 账号别名
+```
+
+注意：Trae CN 同一账号不要服务端与桌面客户端同时保活（refresh_token 一次一换，互相踢下线）；WorkBuddy 新版桌面端凭据若为加密信封会被拒绝导入，请改用 CodeBuddy CLI 明文凭据；Qoder token 过期后需重新粘贴。
 
 ## 配置
 
@@ -80,7 +112,10 @@ docker compose exec ai-checkin node src/run.mjs test-mail
 | 命令 | 说明 |
 | --- | --- |
 | `serve` | 常驻运行，每天到点自动签到（容器默认命令） |
-| `login [别名]` | 浏览器扫码添加账号；同名别名重新扫码会替换旧会话 |
+| `login [别名]` | 豆包扫码添加账号；同名别名重新扫码会替换旧会话 |
+| `login <平台> [别名]` | 其他平台添加账号：`zhipu`/`minimax`/`jimeng`/`coze`/`coze-code` 扫码，`trae` 粘贴回调，`qoder` 粘贴 token |
+| `import workbuddy <文件> [别名]` | 导入 WorkBuddy 明文凭据 JSON（导入后文件删除） |
+| `import qoder <文件> [别名]` | 导入 Qoder token 文件（第一行 token，第二行可选 machine-id） |
 | `once [别名]` | 立即签到一次（全部账号或单个账号） |
 | `status` | 查看签到时间、开关、邮件提醒模式与各账号状态（不输出凭证） |
 | `set-time HH:MM` | 修改签到时间（`CHECKIN_TIME` 环境变量优先） |
@@ -96,6 +131,8 @@ docker compose exec ai-checkin node src/run.mjs test-mail
 **登录**：容器内 Chromium（Xvfb 虚拟显示，headed 模式）打开豆包登录页，截取二维码供扫码；登录成功后从浏览器收齐 Cookie，经身份接口核验后加密入库。纯 HTTP 扫码曾实测在确认后被服务端拒绝建会话（错误码 2156，疑似风控），因此默认走真实浏览器；旧路保留为 `login --http` 备选。另有 `import` 命令可导入 `doubao-work-accounts/v1` 格式的账号 JSON 作为备选接入方式。
 
 **签到**：真实 Chromium 打开豆包官方活动页，由页面自身的 SDK 现场生成签名参数，再以 CDP 真实鼠标事件点击「立即签到」按钮。裸 HTTP 调用领取接口实测恒被拒绝，且失败写入可能消耗当天额度，因此不采用。每个账号使用独立的持久化浏览器 profile。
+
+**其他平台**：WorkBuddy、Qoder、即梦为纯 HTTP 接口调用（即梦带本地计算的 Sign 头）；Trae CN 为 OAuth 授权 + 合成设备身份 + ECDSA 设备签名续期 + 纯 HTTP 签到，每账号一个设备身份（服务端按设备做绑定上限与每日去重）；智谱、MiniMax、扣子为浏览器型——智谱与扣子在页面加载时由前端自动领取每日奖励，打开首页即完成，MiniMax 打开首页点击签到面板。扣子类结果为弱验证（确认会话有效并已访问），日志与邮件会注明。
 
 **状态与重试**：签到结果分为 `claimed`（领取成功）、`done`（今日已签）、`pending`（已提交待确认）、`needs_login`（登录失效）、`needs_verification`（需人工验证）、`rate_limited`（限流）等。`pending` 每小时重试一次、每天最多 3 次；登录失效与需验证的账号自动暂停，等待重新扫码或人工处理，不会反复重试触发风控。
 
@@ -124,15 +161,20 @@ docker compose exec ai-checkin node src/run.mjs test-mail
 
 ```bash
 DW_STATE_DIR=$(mktemp -d) node tests/mock-test.mjs
+node tests/platforms-test.mjs
 ```
 
-全部使用 mock，不联网、不接触真实账号，覆盖签到流程、防重、错误映射、加密库往返与扫码登录的取码/轮询逻辑。
+全部使用 mock，不联网、不接触真实账号，覆盖豆包签到流程、防重、错误映射、加密库往返、扫码登录取码/轮询，以及 WorkBuddy、Trae CN、Qoder、即梦的接口判定与签名。
 
 ## 致谢
 
 - [245678000000/doubao-work-gateway](https://github.com/245678000000/doubao-work-gateway) — 签到链路与加密存储思路来源
 - [doubao2api](https://github.com/search?q=doubao2api) — 纯 HTTP 二维码登录流程参考
 - tututashu/doubao-auto-checkin、dsh-doubao-signin、dsh-doubao-dock — 浏览器活动页签到做法参考
+- [88lin/workbuddy-auto-signin](https://github.com/88lin/workbuddy-auto-signin) — WorkBuddy / Qoder CN 接口与判定参考（MIT）
+- [smart-open/TraeWorkAssistant](https://github.com/smart-open/TraeWorkAssistant) — Trae CN OAuth 与签到协议参考（MIT）
+- [BorisSun0424-boop/zaoba](https://github.com/BorisSun0424-boop/zaoba) — 智谱清言、MiniMax Code 流程参考（MIT）
+- MUOUKK/workbuddy-auto-signin — 即梦、扣子适配参考（MIT）
 
 ## 许可证
 

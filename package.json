@@ -1,5 +1,5 @@
 {
-  "description": "多平台 AI 每日自动签到：扫码登录、定时签到、邮件提醒。目前支持豆包。零 npm 依赖，零监听端口。",
+  "description": "多平台 AI 每日自动签到：扫码登录、定时签到、邮件提醒。支持豆包、WorkBuddy、Trae CN、Qoder CN、智谱清言、MiniMax Code、即梦、扣子。零 npm 依赖，零监听端口。",
   "engines": {
     "node": ">=22"
   },
@@ -10,9 +10,9 @@
     "login": "node src/run.mjs login",
     "start": "node src/run.mjs serve",
     "status": "node src/run.mjs status",
-    "test": "node tests/mock-test.mjs",
+    "test": "node tests/mock-test.mjs && node tests/platforms-test.mjs",
     "test-mail": "node src/run.mjs test-mail"
   },
   "type": "module",
-  "version": "1.0.0"
+  "version": "1.1.0"
 }
