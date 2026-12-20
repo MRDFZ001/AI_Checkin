@@ -20,7 +20,9 @@ import { browserCheckin } from './browser-checkin.mjs';
 import { notifyCheckin, sendTestMail, mailConfig } from './mail.mjs';
 import { PLATFORMS, platformName, isPlatformId } from './platforms/index.mjs';
 import { parseWorkbuddyCredential, workbuddyCheckin } from './platforms/workbuddy.mjs';
-import { qoderCheckin } from './platforms/qoder.mjs';
+import { qoderCheckin, createQoderAuthorization, pollQoderToken } from './platforms/qoder.mjs';
+import { qrPng } from './qr.mjs';
+import { createServer } from 'node:http';
 import { jimengCheckin, JIMENG_LOGIN_URL, newJimengWebId } from './platforms/jimeng.mjs';
 import {
   createTraeIdentity, createPkce, buildTraeAuthUrl, parseTraeCallback,
@@ -229,7 +231,7 @@ export async function runDue(state, dir, opts = {}) {
   return results;
 }
 
-function qrDir(dir) { return join(dir, 'qr'); }
+export function qrDir(dir) { return join(dir, 'qr'); }
 
 function writeQrStatus(dir, uuid, status, extra = {}) {
   const d = qrDir(dir);
@@ -251,7 +253,7 @@ function cleanupQr(dir, uuid) {
 
 // 入库收尾（浏览器扫码 / 纯 HTTP 扫码共用）：身份核验 → 入库 → 立即跑一次签到验证。
 // cookiesInput：浏览器路径是 dedupe 后的 Cookie 数组，纯 HTTP 路径是 {名:值} 对象。
-async function finalizeLogin(alias, dir, cookiesInput, opts = {}) {
+export async function finalizeLogin(alias, dir, cookiesInput, opts = {}) {
   const cookieArray = Array.isArray(cookiesInput)
     ? cookiesInput
     : Object.entries(cookiesInput || {}).map(([name, value]) => ({
@@ -443,7 +445,7 @@ export async function importCommand(file, dir, opts = {}) {
 
 // ---------- 多平台登录 ----------
 
-function getOrCreatePlatformAccount(state, platformId, alias) {
+export function getOrCreatePlatformAccount(state, platformId, alias) {
   const existing = alias
     ? state.accounts.find((a) => a.platform === platformId && a.alias === alias)
     : null;
@@ -463,7 +465,7 @@ function getOrCreatePlatformAccount(state, platformId, alias) {
 }
 
 // 平台账号入库收尾：保存会话 → 立即跑一次签到验证。
-async function finalizePlatformAccount(platformId, alias, dir, session, opts = {}) {
+export async function finalizePlatformAccount(platformId, alias, dir, session, opts = {}) {
   const state = loadState(dir);
   const account = getOrCreatePlatformAccount(state, platformId, alias);
   if (session) account.session = session;
@@ -488,16 +490,66 @@ function readStdinLine(prompt) {
   });
 }
 
-// Trae CN 登录：打印授权链接，用户浏览器登录后粘贴回调 URL。
-async function traeLoginCommand(alias, dir, callbackArg) {
+// Trae CN 登录：授权页在容器浏览器打开并截图，用户扫码/手机号登录，
+// 回调跳回容器内 127.0.0.1:17388 自动接收，不用粘贴。--paste 为旧路备选。
+async function traeLoginCommand(alias, dir, opts = {}) {
   const identity = createTraeIdentity();
   const pkce = createPkce();
   const loginTraceId = randomBytes(16).toString('hex');
   const url = buildTraeAuthUrl(identity, { loginTraceId, codeChallenge: pkce.challenge });
-  console.log('请在自己浏览器打开下面的链接并登录 Trae CN：');
-  console.log(url);
-  console.log('登录完成后浏览器会跳转到一个打不开的 127.0.0.1 地址（正常现象），把地址栏完整 URL 复制粘贴到这里回车：');
-  const callbackUrl = callbackArg || await readStdinLine('回调 URL：');
+  let callbackUrl = opts.callbackArg;
+  if (!callbackUrl && opts.paste) {
+    console.log('请在自己浏览器打开下面的链接并登录 Trae CN：');
+    console.log(url);
+    console.log('登录完成后浏览器会跳转到一个打不开的 127.0.0.1 地址（正常现象），把地址栏完整 URL 复制粘贴到这里回车：');
+    callbackUrl = await readStdinLine('回调 URL：');
+  }
+  if (!callbackUrl) {
+    // 容器内监听回环回调 + 浏览器截图扫码
+    let captured = null;
+    const server = createServer((req, res) => {
+      if (req.url && req.url.startsWith('/authorize')) {
+        captured = `http://127.0.0.1:17388${req.url}`;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<h2>登录成功，可以关闭此页面</h2>');
+      } else {
+        res.writeHead(404); res.end();
+      }
+    });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(17388, '127.0.0.1', resolve);
+    }).catch((e) => {
+      throw new Error(`回调监听端口 17388 被占用（${e.message}），可改用 login trae --paste 粘贴回调`);
+    });
+    const uuid = randomUUID();
+    const d = qrDir(dir);
+    mkdirSync(d, { recursive: true });
+    const onQr = async (pngBytes) => {
+      writeFileSync(join(d, `login-${uuid}.png`), pngBytes);
+      writeFileSync(join(d, 'login.png'), pngBytes);
+      writeQrStatus(dir, uuid, 'waiting_scan', { createdAt: Date.now(), platform: 'trae' });
+      console.log(`Trae 登录页截图已生成：${join(d, 'login.png')}，请打开图片扫码或按页面方式登录（5 分钟内有效，截图每 20 秒刷新）。`);
+    };
+    try {
+      const { status, page } = await browserWaitLogin({
+        profileDir: join(dir, 'profiles', `trae-login-${uuid}`),
+        url,
+        onQr,
+        isLoggedIn: async () => Boolean(captured),
+      });
+      if (page) await page.close().catch(() => {});
+      if (status !== 'confirmed' || !captured) {
+        console.log('登录未完成（超时），请重新运行 login trae。');
+        cleanupQr(dir, uuid);
+        return 1;
+      }
+      callbackUrl = captured;
+    } finally {
+      server.close();
+      cleanupQr(dir, uuid);
+    }
+  }
   const parsed = parseTraeCallback(callbackUrl);
   if (parsed.loginTraceId && parsed.loginTraceId !== loginTraceId) {
     console.log('回调与本次登录会话不匹配（loginTraceID 不一致），请重新运行 login trae。');
@@ -522,13 +574,72 @@ async function traeLoginCommand(alias, dir, callbackArg) {
   return finalizePlatformAccount('trae', alias || parsed.name || undefined, dir, session);
 }
 
-// Qoder CN 登录：粘贴桌面端 access token（可选第二行 machine-id）。
-async function qoderLoginCommand(alias, dir) {
-  console.log('请粘贴 Qoder 桌面端的 access token 后回车（token 会过期，失效后重新粘贴）：');
-  const token = await readStdinLine('token：');
-  if (!token) { console.log('token 为空，已取消。'); return 1; }
-  const machineId = await readStdinLine('machine-id（可选，没有直接回车）：');
-  return finalizePlatformAccount('qoder', alias, dir, { token, machineId: machineId || '' });
+// Qoder CN 登录：设备授权二维码，手机扫码登录确认，服务端轮询拿 token。
+// --paste 为旧路备选（粘贴桌面端 token）。
+async function qoderLoginCommand(alias, dir, opts = {}) {
+  if (opts.paste) {
+    console.log('请粘贴 Qoder 桌面端的 access token 后回车（token 会过期，失效后重新粘贴）：');
+    const token = await readStdinLine('token：');
+    if (!token) { console.log('token 为空，已取消。'); return 1; }
+    const machineId = await readStdinLine('machine-id（可选，没有直接回车）：');
+    return finalizePlatformAccount('qoder', alias, dir, { token, machineId: machineId || '' });
+  }
+  const auth = createQoderAuthorization();
+  const d = qrDir(dir);
+  mkdirSync(d, { recursive: true });
+  writeFileSync(join(d, 'login.png'), qrPng(auth.authUrl));
+  writeQrStatus(dir, 'qoder', 'waiting_scan', { createdAt: Date.now(), platform: 'qoder' });
+  console.log(`请用手机扫码登录 Qoder 并确认授权，二维码图片：${join(d, 'login.png')}`);
+  console.log(`也可以在浏览器打开链接登录：${auth.authUrl}`);
+  const deadline = Date.now() + 300000;
+  while (Date.now() < deadline) {
+    const session = await pollQoderToken(auth).catch((e) => {
+      console.log(`轮询出错：${e.message}，继续等待……`);
+      return null;
+    });
+    if (session) {
+      cleanupQr(dir, 'qoder');
+      return finalizePlatformAccount('qoder', alias || session.name || undefined, dir, session);
+    }
+    await sleep(3000);
+  }
+  cleanupQr(dir, 'qoder');
+  console.log('登录未完成（超时），请重新运行 login qoder。');
+  return 1;
+}
+
+// WorkBuddy 登录：扫描 CodeBuddy CLI 一次性登录容器落下的明文凭据并自动导入。
+// 没找到时打印一次性登录容器命令（glibc 镜像，登录后凭据落数据卷）。
+async function workbuddyLoginCommand(alias, dir) {
+  const candidates = [
+    join(dir, 'codebuddy-home', '.local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info'),
+    join(dir, 'codebuddy-home', '.config/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info'),
+  ];
+  const found = candidates.find((f) => existsSync(f));
+  if (!found) {
+    console.log('还没找到 CodeBuddy CLI 登录凭据。先在 NAS 上跑一次性登录容器（只需一次）：');
+    console.log('');
+    console.log('docker run --rm -it \\');
+    console.log(`  -v ${dir}:/data \\`);
+    console.log('  -e HOME=/data/codebuddy-home \\');
+    console.log('  -e CODEBUDDY_INTERNET_ENVIRONMENT=internal \\');
+    console.log('  node:22-slim sh -c "npm i -g @tencent-ai/codebuddy-code --registry=https://registry.npmmirror.com && codebuddy"');
+    console.log('');
+    console.log('选 Chinese Site，把终端里的登录链接复制到浏览器微信扫码登录，登完 Ctrl+C 退出，');
+    console.log('再跑一次 login workbuddy，凭据会自动导入并删除。');
+    return 1;
+  }
+  let session;
+  try {
+    session = parseWorkbuddyCredential(readFileSync(found, 'utf8'));
+  } catch (e) {
+    console.log(`凭据解析失败：${e.message}`);
+    return 1;
+  }
+  const code = await finalizePlatformAccount('workbuddy', alias, dir, session);
+  try { rmSync(join(dir, 'codebuddy-home'), { recursive: true, force: true }); } catch { /* ignore */ }
+  console.log('CLI 登录凭据已导入并清理。');
+  return code;
 }
 
 // WorkBuddy 导入：凭据 JSON 文件（导入后删除文件，避免明文 token 留盘）。
@@ -558,8 +669,26 @@ async function qoderImportCommand(file, alias, dir) {
   return code;
 }
 
+// 手机号+验证码接力：程序提示输入，自动填入登录页（平台无二维码时的自有登录方式）。
+export async function phoneLoginPrepare(page, prompt = readStdinLine) {
+  await page.clickByText(['手机号登录', '验证码登录', '^登录$']).catch(() => null);
+  await sleep(2000);
+  const phone = await prompt('请输入手机号：');
+  if (!phone) throw new Error('手机号为空，已取消');
+  const filledPhone = await page.fillInput(['手机号', '手机号码', 'tel', 'phone'], phone);
+  if (!filledPhone) throw new Error('页面上没找到手机号输入框，请改用扫码登录');
+  await page.clickByText(['获取验证码', '发送验证码', '获取短信验证码']);
+  const code = await prompt('请输入短信验证码：');
+  if (!code) throw new Error('验证码为空，已取消');
+  const filledCode = await page.fillInput(['验证码', 'code'], code);
+  if (!filledCode) throw new Error('页面上没找到验证码输入框');
+  await page.clickByText(['^登录$', '立即登录', '登录/注册', '^确定$']);
+  await sleep(3000);
+}
+
 // 浏览器扫码平台登录（智谱 / MiniMax / 扣子 / 扣子编程 / 即梦）。
-async function browserLoginPlatformCommand(platformId, alias, dir) {
+// opts.phone=true 时改用手机号+验证码接力。
+async function browserLoginPlatformCommand(platformId, alias, dir, opts = {}) {
   const state = loadState(dir);
   const account = getOrCreatePlatformAccount(state, platformId, alias);
   saveState(state, dir);
@@ -578,6 +707,7 @@ async function browserLoginPlatformCommand(platformId, alias, dir) {
         profileDir: join(dir, 'profiles', `jimeng-${account.id}`),
         url: JIMENG_LOGIN_URL,
         onQr,
+        prepare: opts.phone ? phoneLoginPrepare : undefined,
         isLoggedIn: async (p) => {
           const cookies = await p.getCookies().catch(() => []);
           return browserCookieValue(cookies, 'sessionid', 'jianying.com').length > 20;
@@ -598,7 +728,7 @@ async function browserLoginPlatformCommand(platformId, alias, dir) {
       cleanupQr(dir, uuid);
       return finalizePlatformAccount('jimeng', account.alias, dir, session);
     }
-    const status = await browserPlatformLogin(platformId, account, dir, onQr);
+    const status = await browserPlatformLogin(platformId, account, dir, onQr, opts.phone ? phoneLoginPrepare : undefined);
     cleanupQr(dir, uuid);
     if (status !== 'confirmed') {
       console.log(`登录未完成（超时），请重新运行 login ${platformId}。`);
@@ -646,6 +776,10 @@ export async function retestCommand(idOrAlias, dir, opts = {}) {
 // serve：常驻，每 60 秒检查一次北京时间，到点依次签到
 export async function serve(dir, opts = {}) {
   pruneLogs(dir);
+  if (process.env.WEB_PORT) {
+    const { startWeb } = await import('./web.mjs');
+    await startWeb(dir);
+  }
   console.log(`ai-checkin 已启动，每天 ${effectiveTime(loadState(dir))}（北京时间）自动签到。Ctrl+C 退出。`);
   const busy = new Set();
   const tick = async () => {
@@ -693,6 +827,12 @@ async function main() {
   const [cmd, arg, arg2] = process.argv.slice(2);
   switch (cmd) {
     case 'serve': await serve(dir); break;
+    case 'web': {
+      // 网页端 + 定时签到一起跑（Linux/Windows 本地部署用）
+      if (!process.env.WEB_PORT) process.env.WEB_PORT = '18090';
+      await serve(dir);
+      break;
+    }
     case 'once': {
       // 手动跑 = 立即真提交（pending 时不等 30 分钟），不再只回查糊弄
       const state = loadState(dir);
@@ -719,14 +859,16 @@ async function main() {
         const alias = positional[1];
         if (first === 'trae') {
           const cbIdx = rest.indexOf('--callback');
-          process.exit(await traeLoginCommand(alias, dir, cbIdx >= 0 ? rest[cbIdx + 1] : undefined));
+          process.exit(await traeLoginCommand(alias, dir, {
+            callbackArg: cbIdx >= 0 ? rest[cbIdx + 1] : undefined,
+            paste: rest.includes('--paste'),
+          }));
         } else if (first === 'qoder') {
-          process.exit(await qoderLoginCommand(alias, dir));
+          process.exit(await qoderLoginCommand(alias, dir, { paste: rest.includes('--paste') }));
         } else if (first === 'workbuddy') {
-          console.log('WorkBuddy 用导入凭据文件接入：node src/run.mjs import workbuddy <凭据文件> [别名]');
-          process.exit(1);
+          process.exit(await workbuddyLoginCommand(alias, dir));
         } else {
-          process.exit(await browserLoginPlatformCommand(first, alias, dir));
+          process.exit(await browserLoginPlatformCommand(first, alias, dir, { phone: rest.includes('--phone') }));
         }
         break;
       }
@@ -788,9 +930,11 @@ async function main() {
       console.log([
         '用法：node src/run.mjs <命令>',
         '  serve              常驻，每天到点（默认 09:30 北京时间，CHECKIN_TIME 或 set-time 可改）自动签到',
+        '  web                网页端 + 定时签到（默认 http://127.0.0.1:18090，WEB_PORT/WEB_HOST/WEB_PASSWORD 可配）',
         '  once [别名或id]    立即跑一次（全部或单个账号）',
         '  login [别名]       豆包扫码加账号（容器内 Chromium 打开登录页截图二维码，豆包 App 扫码）',
-        '  login <平台> [别名]  其他平台加账号：zhipu/minimax/jimeng/coze/coze-code 扫码，trae 粘贴回调，qoder 粘贴 token',
+        '  login <平台> [别名]  其他平台加账号：zhipu/minimax/jimeng/coze/coze-code/trae 扫码，qoder 二维码授权，workbuddy CLI 登录导入',
+        '  login <平台> --phone  浏览器平台改用手机号+验证码登录（程序提示输入并自动填入页面）',
         '  import workbuddy <文件> [别名]  导入 WorkBuddy 明文凭据 JSON（导入后文件删除）',
         '  import qoder <文件> [别名]  导入 Qoder token 文件（第一行 token，第二行可选 machine-id）',
         '  login --http [别名]  纯 HTTP 扫码旧路（三次失败 2156，仅备选）',

@@ -140,14 +140,14 @@ export async function browserPlatformCheckin(platformId, account, dir) {
 }
 
 // 浏览器平台登录：截图等待用户扫码/验证码，成功后返回（profile 已保存登录态）。
-export async function browserPlatformLogin(platformId, account, dir, onQr) {
+export async function browserPlatformLogin(platformId, account, dir, onQr, prepareOverride) {
   const def = BROWSER_PLATFORMS[platformId];
   const { status, page } = await browserWaitLogin({
     profileDir: profileDirFor(dir, platformId, account.id),
     url: def.loginUrl,
     onQr,
     isLoggedIn: (p) => def.isLoggedIn(p),
-    prepare: def.prepare ? (p) => def.prepare(p) : undefined,
+    prepare: prepareOverride || (def.prepare ? (p) => def.prepare(p) : undefined),
   });
   if (page) await page.close().catch(() => {});
   return status;

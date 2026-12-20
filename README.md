@@ -4,16 +4,16 @@
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED.svg)](docker-compose.yml)
 [![Node](https://img.shields.io/badge/Node-%3E%3D22-339933.svg)](package.json)
 
-多平台 AI 每日自动签到服务：扫码登录、定时签到、邮件提醒。支持豆包、WorkBuddy、Trae CN、Qoder CN、智谱清言、MiniMax Code、即梦、扣子与扣子编程。零 npm 依赖，零监听端口，适合部署在 NAS 或任意 Docker 主机上常驻运行。
+多平台 AI 每日自动签到服务：扫码登录、定时签到、邮件提醒，带网页管理端。支持豆包、WorkBuddy、Trae CN、Qoder CN、智谱清言、MiniMax Code、即梦、扣子与扣子编程。零 npm 依赖。提供三种部署方式，**按自己的设备选一种**：NAS / 服务器用 Docker，Linux 用一键安装脚本，Windows 下载解压双击启动。
 
 ## 支持平台
 
 | 平台 | 状态 | 每日奖励 | 登录方式 |
 | --- | --- | --- | --- |
 | 豆包 | 已支持（实测） | 工作额度 +200 | 豆包 App 扫码 |
-| WorkBuddy | 实验性 | 100 积分 | 导入桌面端/CLI 明文凭据文件 |
-| Trae CN | 实验性 | 约 100 积分 | 浏览器 OAuth 登录后粘贴回调 URL |
-| Qoder CN | 实验性 | 100 Credits（10:00 刷新） | 粘贴桌面端 access token |
+| WorkBuddy | 实验性 | 100 积分 | CodeBuddy CLI 登录（浏览器微信扫码）后自动导入 |
+| Trae CN | 实验性 | 约 100 积分 | 授权页扫码/手机号登录，回调自动接收 |
+| Qoder CN | 实验性 | 100 Credits（10:00 刷新） | 设备授权二维码，手机扫码确认 |
 | 智谱清言 | 实验性 | 每日登录积分 | 浏览器扫码 |
 | MiniMax Code | 实验性 | 400 积分（第 4/7 天 1000） | 微信扫码 |
 | 即梦 | 实验性 | 每日免费积分 | 浏览器登录 |
@@ -23,14 +23,17 @@
 
 ## 功能特性
 
-- **扫码登录**：容器内 Chromium 打开豆包真实登录页生成二维码，用豆包 App 扫码确认即完成接入，无需导出 Cookie 或 JSON。支持多账号（上限 20 个），逐个扫码添加。
+- **扫码登录**：各平台均可在本机完成登录——浏览器打开真实登录页截图扫码、设备授权二维码、或手机号验证码接力，无需导出 Cookie、找凭据文件或粘贴 token。支持多账号多平台。
+- **网页管理端**：浏览器打开即可看账号状态、添加账号扫码、立即签到、改签到时间；可设访问密码。
 - **自动签到**：每天到点依次为全部账号签到，账号间随机间隔 5–10 秒；登录后立即跑一次签到验证会话可用性。
 - **签到时间可调**：默认每天北京时间 09:30，可通过环境变量或命令修改。
 - **邮件提醒**：可选配置 SMTP，签到后发送结果汇总邮件；可设置为每次运行都发、仅失败时发或关闭。
 - **凭证加密存储**：账号会话以 AES-256-GCM 加密保存在本地数据目录，磁盘上不落明文。
 - **防重与限次**：提交前先落盘预留状态，避免重复领取；服务端返回待确认时每小时限次重试，每天最多 3 次，不高频刷接口。
 
-## 快速开始
+## 部署方式（三选一）
+
+### 方式一：NAS / 服务器 Docker 部署
 
 前置条件：Docker 与 Docker Compose v2。
 
@@ -40,46 +43,49 @@ cd AI_Checkin
 docker compose up -d --build
 ```
 
-添加账号（扫码登录）：
+启动后浏览器打开 `http://NAS地址:18090` 进入网页端，添加账号扫码登录即可。局域网访问请在 `docker-compose.yml` 里设置 `WEB_PASSWORD`。不用网页端时删掉 `ports` 与 `WEB_*` 环境变量，改用下面的命令行登录。
+
+### 方式二：Linux 部署
+
+前置条件：Node.js ≥ 22；浏览器扫码登录需要 Chromium（Debian/Ubuntu：`sudo apt install -y chromium xvfb fonts-noto-cjk`）。
 
 ```bash
-docker compose exec ai-checkin node src/run.mjs login 账号别名
+curl -fsSL https://raw.githubusercontent.com/MRDFZ001/AI_Checkin/main/install.sh | bash
+~/ai-checkin/start.sh
 ```
 
-命令运行后，二维码图片生成在宿主机 `data/qr/login.png`。打开该图片，用豆包 App 扫码并在手机上点确认（约 170 秒内有效，过期重新运行命令生成新码）。确认后程序自动核验身份、加密入库，并立即跑一次签到验证。
+浏览器打开 `http://127.0.0.1:18090` 管理账号。安装脚本同时生成 systemd 用户服务，`systemctl --user enable --now ai-checkin` 可开机自启。局域网访问：`WEB_HOST=0.0.0.0 WEB_PASSWORD=你的密码 ~/ai-checkin/start.sh`。
 
-查看状态：
+### 方式三：Windows 部署
+
+前置条件：安装 [Node.js 22+](https://nodejs.org/)；扫码登录使用系统自带的 Chrome 或 Edge，无需另装浏览器。
+
+1. 下载本仓库 ZIP 并解压（GitHub 页面 Code → Download ZIP）。
+2. 双击 `start.bat`，浏览器自动打开网页端 `http://127.0.0.1:18090`。
+3. 在网页端添加账号扫码登录。关闭启动窗口即停止服务；需要常驻时保持窗口开启，或用任务计划程序开机运行 `start.bat`。
+
+### 添加账号
+
+推荐在网页端添加：选平台、填别名、点开始登录，二维码直接显示在页面上扫码；手机号登录的平台在页面输入手机号与验证码。登录成功后程序自动加密入库并立即跑一次签到验证。
+
+也可以用命令行（Docker 部署加前缀 `docker compose exec ai-checkin`，Linux/Windows 在项目目录直接运行）：
 
 ```bash
-docker compose exec ai-checkin node src/run.mjs status
-docker compose logs -f
+node src/run.mjs login 账号别名              # 豆包扫码（截图在 data/qr/login.png）
+node src/run.mjs login zhipu 账号别名        # 智谱清言扫码
+node src/run.mjs login minimax 账号别名      # MiniMax Code 微信扫码
+node src/run.mjs login jimeng 账号别名       # 即梦扫码
+node src/run.mjs login coze 账号别名         # 扣子扫码
+node src/run.mjs login coze-code --phone 账号别名  # 扣子编程手机号验证码
+node src/run.mjs login trae 账号别名         # Trae CN 授权页扫码，回调自动接收
+node src/run.mjs login qoder 账号别名        # Qoder 设备授权二维码
+node src/run.mjs login workbuddy 账号别名    # WorkBuddy：按提示跑一次性 CLI 登录容器后自动导入
+node src/run.mjs status                      # 查看状态
 ```
 
-此后容器常驻，每天到点自动签到，无需其他操作。Qoder CN 额度每天 10:00 刷新，该平台账号自动在 10:05 后执行，其余平台按配置的签到时间执行。
+浏览器类平台加 `--phone` 可改用手机号+验证码登录。Qoder CN 额度每天 10:00 刷新，该平台账号自动在 10:05 后执行，其余平台按配置的签到时间执行。
 
-### 其他平台登录
-
-```bash
-# 智谱清言 / MiniMax Code / 即梦 / 扣子 / 扣子编程：浏览器扫码（截图在 data/qr/login.png）
-docker compose exec ai-checkin node src/run.mjs login zhipu 账号别名
-docker compose exec ai-checkin node src/run.mjs login minimax 账号别名
-docker compose exec ai-checkin node src/run.mjs login jimeng 账号别名
-docker compose exec ai-checkin node src/run.mjs login coze 账号别名
-docker compose exec ai-checkin node src/run.mjs login coze-code 账号别名
-
-# Trae CN：按提示在浏览器打开授权链接登录，再把回调 URL 粘贴回来（需 -it）
-docker compose exec -it ai-checkin node src/run.mjs login trae 账号别名
-
-# Qoder CN：粘贴桌面端 access token
-docker compose exec -it ai-checkin node src/run.mjs login qoder 账号别名
-
-# WorkBuddy：把电脑上登录后的明文凭据文件放到 data/ 下再导入
-# 凭据位置：~/.workbuddy/auth/workbuddy-desktop.info（旧版明文）
-# 或 CodeBuddy CLI 的 Tencent-Cloud.coding-copilot.info
-docker compose exec ai-checkin node src/run.mjs import workbuddy /data/workbuddy-desktop.info 账号别名
-```
-
-注意：Trae CN 同一账号不要服务端与桌面客户端同时保活（refresh_token 一次一换，互相踢下线）；WorkBuddy 新版桌面端凭据若为加密信封会被拒绝导入，请改用 CodeBuddy CLI 明文凭据；Qoder token 过期后需重新粘贴。
+注意：Trae CN 同一账号不要服务端与桌面客户端同时保活（refresh_token 一次一换，互相踢下线）。
 
 ## 配置
 
@@ -103,7 +109,7 @@ docker compose exec ai-checkin node src/run.mjs import workbuddy /data/workbuddy
 docker compose exec ai-checkin node src/run.mjs test-mail
 ```
 
-不使用 Docker 时，需要 Node.js ≥ 22 以及本机可用的 Chromium（`CHROMIUM_PATH` 指定路径）与 Xvfb，环境变量参考 `.env.example`，入口为 `node src/run.mjs serve`。
+Linux/Windows 直接运行时环境变量参考 `.env.example`；网页端变量：`WEB_PORT`（默认 18090，`web` 命令自动启用）、`WEB_HOST`（默认 `127.0.0.1`，局域网访问设 `0.0.0.0` 并务必设 `WEB_PASSWORD`）。
 
 ## 命令一览
 
@@ -113,7 +119,8 @@ docker compose exec ai-checkin node src/run.mjs test-mail
 | --- | --- |
 | `serve` | 常驻运行，每天到点自动签到（容器默认命令） |
 | `login [别名]` | 豆包扫码添加账号；同名别名重新扫码会替换旧会话 |
-| `login <平台> [别名]` | 其他平台添加账号：`zhipu`/`minimax`/`jimeng`/`coze`/`coze-code` 扫码，`trae` 粘贴回调，`qoder` 粘贴 token |
+| `login <平台> [别名]` | 其他平台添加账号：`zhipu`/`minimax`/`jimeng`/`coze`/`coze-code`/`trae` 扫码，`qoder` 二维码授权，`workbuddy` CLI 登录导入；加 `--phone` 用手机号验证码 |
+| `web` | 网页端 + 定时签到（默认 `http://127.0.0.1:18090`） |
 | `import workbuddy <文件> [别名]` | 导入 WorkBuddy 明文凭据 JSON（导入后文件删除） |
 | `import qoder <文件> [别名]` | 导入 Qoder token 文件（第一行 token，第二行可选 machine-id） |
 | `once [别名]` | 立即签到一次（全部账号或单个账号） |
@@ -132,7 +139,7 @@ docker compose exec ai-checkin node src/run.mjs test-mail
 
 **签到**：真实 Chromium 打开豆包官方活动页，由页面自身的 SDK 现场生成签名参数，再以 CDP 真实鼠标事件点击「立即签到」按钮。裸 HTTP 调用领取接口实测恒被拒绝，且失败写入可能消耗当天额度，因此不采用。每个账号使用独立的持久化浏览器 profile。
 
-**其他平台**：WorkBuddy、Qoder、即梦为纯 HTTP 接口调用（即梦带本地计算的 Sign 头）；Trae CN 为 OAuth 授权 + 合成设备身份 + ECDSA 设备签名续期 + 纯 HTTP 签到，每账号一个设备身份（服务端按设备做绑定上限与每日去重）；智谱、MiniMax、扣子为浏览器型——智谱与扣子在页面加载时由前端自动领取每日奖励，打开首页即完成，MiniMax 打开首页点击签到面板。扣子类结果为弱验证（确认会话有效并已访问），日志与邮件会注明。
+**其他平台**：WorkBuddy、Qoder、即梦为纯 HTTP 接口调用（即梦带本地计算的 Sign 头；Qoder 设备授权 token 自动续期）；Trae CN 为 OAuth 授权 + 合成设备身份 + ECDSA 设备签名续期 + 纯 HTTP 签到，每账号一个设备身份（服务端按设备做绑定上限与每日去重），授权页在本地浏览器打开扫码、回调跳回本机自动接收；智谱、MiniMax、扣子为浏览器型——智谱与扣子在页面加载时由前端自动领取每日奖励，打开首页即完成，MiniMax 打开首页点击签到面板。扣子类结果为弱验证（确认会话有效并已访问），日志与邮件会注明。
 
 **状态与重试**：签到结果分为 `claimed`（领取成功）、`done`（今日已签）、`pending`（已提交待确认）、`needs_login`（登录失效）、`needs_verification`（需人工验证）、`rate_limited`（限流）等。`pending` 每小时重试一次、每天最多 3 次；登录失效与需验证的账号自动暂停，等待重新扫码或人工处理，不会反复重试触发风控。
 
@@ -175,6 +182,8 @@ node tests/platforms-test.mjs
 - [smart-open/TraeWorkAssistant](https://github.com/smart-open/TraeWorkAssistant) — Trae CN OAuth 与签到协议参考（MIT）
 - [BorisSun0424-boop/zaoba](https://github.com/BorisSun0424-boop/zaoba) — 智谱清言、MiniMax Code 流程参考（MIT）
 - MUOUKK/workbuddy-auto-signin — 即梦、扣子适配参考（MIT）
+- [QwenLM/qwen-code](https://github.com/QwenLM/qwen-code) — Qoder 设备授权协议参考（Apache-2.0）
+- [kazuhikoarase/qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) — 二维码编码（MIT，vendored 于 `src/vendor/`）
 
 ## 许可证
 

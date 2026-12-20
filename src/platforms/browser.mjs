@@ -123,6 +123,30 @@ export async function launchPage({ profileDir, keepProfile = true } = {}) {
       await page.clickAt(target.x, target.y);
       return target.text;
     },
+    async insertText(text) {
+      await send('Input.insertText', { text });
+    },
+    // 按 placeholder/类型找输入框，点击聚焦后输入文本。找不到返回 false。
+    async fillInput(patterns, value) {
+      const target = await evaluate(`(() => {
+        const pats = ${JSON.stringify(patterns)}.map((p) => new RegExp(p, 'i'));
+        for (const el of document.querySelectorAll('input')) {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          const hint = [el.placeholder, el.type, el.name, el.id, el.getAttribute('aria-label')]
+            .filter(Boolean).join(' ');
+          if (pats.some((p) => p.test(hint))) {
+            return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+          }
+        }
+        return null;
+      })()`);
+      if (!target) return false;
+      await page.clickAt(target.x, target.y);
+      await sleep(300);
+      await page.insertText(value);
+      return true;
+    },
     async close() {
       try { await cdp.send('Browser.close', {}, undefined, 3000); } catch { /* ignore */ }
       await sleep(300);
