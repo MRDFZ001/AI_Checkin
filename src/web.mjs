@@ -263,8 +263,12 @@ export async function startWeb(dir, opts = {}) {
   const port = Number(opts.port || process.env.WEB_PORT || 18090);
   const host = opts.host || process.env.WEB_HOST || '127.0.0.1';
   const password = process.env.WEB_PASSWORD || '';
+  // 反向代理子路径（如 https://example.com/ai）：请求带前缀时自动剥离，
+  // 页面 API 调用自动带前缀；直连端口访问不受影响。
+  const basePath = String(opts.basePath || process.env.WEB_BASE_PATH || '').replace(/\/$/, '');
   const authToken = randomBytes(24).toString('hex');
   const jobs = new Map();
+  const authFails = new Map(); // ip -> {count, lockedUntil}，防密码爆破
 
   const isLoopback = ['127.0.0.1', 'localhost', '::1'].includes(host);
   if (!isLoopback && !password) {
@@ -276,21 +280,35 @@ export async function startWeb(dir, opts = {}) {
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      const path = url.pathname;
+      let path = url.pathname;
+      if (basePath && (path === basePath || path.startsWith(`${basePath}/`))) {
+        path = path.slice(basePath.length) || '/';
+      }
 
       if (req.method === 'GET' && path === '/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(PAGE_HTML);
+        res.end(PAGE_HTML.replaceAll('__BASE_PATH__', basePath));
         return;
       }
 
       if (req.method === 'POST' && path === '/api/auth') {
+        const ip = req.socket.remoteAddress || 'unknown';
+        const fail = authFails.get(ip);
+        if (fail && fail.lockedUntil > Date.now()) {
+          sendJson(res, 429, { error: '尝试次数过多，请 5 分钟后再试' });
+          return;
+        }
         const body = await readJsonBody(req);
         if (!password || body.password === password) {
+          authFails.delete(ip);
           sendJson(res, 200, { ok: true }, {
             'Set-Cookie': `ai_checkin_token=${authToken}; HttpOnly; SameSite=Lax; Path=/`,
           });
         } else {
+          const entry = authFails.get(ip) || { count: 0, lockedUntil: 0 };
+          entry.count += 1;
+          if (entry.count >= 5) { entry.lockedUntil = Date.now() + 5 * 60 * 1000; entry.count = 0; }
+          authFails.set(ip, entry);
           sendJson(res, 401, { error: '密码不正确' });
         }
         return;
@@ -554,6 +572,7 @@ const PAGE_HTML = `<!DOCTYPE html>
 </main>
 <div id="toast"></div>
 <script>
+var BASE = '__BASE_PATH__';
 var jobId = null, pollTimer = null;
 function toast(msg) {
   var t = document.getElementById('toast');
@@ -561,7 +580,7 @@ function toast(msg) {
   setTimeout(function(){ t.style.display = 'none'; }, 3500);
 }
 function api(path, opts) {
-  return fetch(path, Object.assign({headers:{'Content-Type':'application/json'}}, opts || {}))
+  return fetch(BASE + path, Object.assign({headers:{'Content-Type':'application/json'}}, opts || {}))
     .then(function(r){ return r.json().then(function(j){ return {code:r.status, body:j}; }); });
 }
 function esc(s) {
@@ -674,7 +693,7 @@ function pollJob() {
     var j = r.body;
     document.getElementById('loginMsg').textContent = j.message || '';
     if (j.hasQr) {
-      document.getElementById('qrImg').src = '/api/login/' + jobId + '/qr.png?t=' + Date.now();
+      document.getElementById('qrImg').src = BASE + '/api/login/' + jobId + '/qr.png?t=' + Date.now();
       document.getElementById('qrImg').style.display = 'inline-block';
     } else {
       document.getElementById('qrImg').style.display = 'none';

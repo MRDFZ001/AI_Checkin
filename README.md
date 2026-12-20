@@ -109,7 +109,7 @@ node src/run.mjs status                      # 查看状态
 docker compose exec ai-checkin node src/run.mjs test-mail
 ```
 
-Linux/Windows 直接运行时环境变量参考 `.env.example`；网页端变量：`WEB_PORT`（默认 18090，`web` 命令自动启用）、`WEB_HOST`（默认 `127.0.0.1`，局域网访问设 `0.0.0.0` 并务必设 `WEB_PASSWORD`）。
+Linux/Windows 直接运行时环境变量参考 `.env.example`；网页端变量：`WEB_PORT`（默认 18090，`web` 命令自动启用）、`WEB_HOST`（默认 `127.0.0.1`，局域网访问设 `0.0.0.0` 并务必设 `WEB_PASSWORD`）、`WEB_BASE_PATH`（反向代理子路径，如挂在 `https://example.com/ai` 时设 `/ai`，直连端口访问不受影响）。密码连续输错 5 次锁定 5 分钟。
 
 ## 命令一览
 

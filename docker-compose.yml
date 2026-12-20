@@ -20,6 +20,7 @@ services:
       WEB_PORT: "18090"
       WEB_HOST: 0.0.0.0
       # WEB_PASSWORD: "改成你的密码"
+      # WEB_BASE_PATH: /ai   # 经反向代理挂子路径时设置，如 https://example.com/ai
     # Chromium 需要足够共享内存，否则标签页容易崩
     shm_size: 256mb
     volumes:
