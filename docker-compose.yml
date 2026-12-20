@@ -1,0 +1,23 @@
+services:
+  ai-checkin:
+    build: .
+    container_name: ai-checkin
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      DW_STATE_DIR: /data
+      # 每日签到时间（北京时间 HH:MM），不填默认 09:30；也可用 set-time 命令修改
+      # CHECKIN_TIME: "09:30"
+      # 邮件提醒（可选）：填了 SMTP_HOST 才启用，签到后发送结果邮件
+      # SMTP_HOST: smtp.example.com
+      # SMTP_PORT: "465"            # 465=隐式 TLS，587=STARTTLS，25=明文
+      # SMTP_USER: you@example.com
+      # SMTP_PASS: ""               # 多数邮箱需填授权码而非登录密码
+      # MAIL_FROM: you@example.com  # 不填默认用 SMTP_USER
+      # MAIL_TO: you@example.com    # 收件人，多个用逗号分隔；不填默认发给发件人
+      # MAIL_NOTIFY: always         # always=每次运行都发 / failure=仅失败时发 / off=关闭
+    # Chromium 需要足够共享内存，否则标签页容易崩
+    shm_size: 256mb
+    volumes:
+      - ./data:/data
+    # 没有 ports：签到不需要任何对外/对局域网端口，出站只访问豆包与 SMTP 服务器

@@ -1,0 +1,18 @@
+{
+  "description": "多平台 AI 每日自动签到：扫码登录、定时签到、邮件提醒。目前支持豆包。零 npm 依赖，零监听端口。",
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "name": "ai-checkin",
+  "scripts": {
+    "checkin-once": "node src/run.mjs once",
+    "login": "node src/run.mjs login",
+    "start": "node src/run.mjs serve",
+    "status": "node src/run.mjs status",
+    "test": "node tests/mock-test.mjs",
+    "test-mail": "node src/run.mjs test-mail"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}
